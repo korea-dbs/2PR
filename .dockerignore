@@ -1,0 +1,9 @@
+results/
+data/
+**/__pycache__
+bench/rerank_recall
+bench/faiss3tier
+bench/faiss_bench
+pgvector_tier3/**/*.o
+pgvector_tier3/**/*.so
+pgvector_tier3/**/*.bc
