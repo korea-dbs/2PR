@@ -39,7 +39,7 @@ scripts/run_all.sh                # everything below, in order
 | variable | default | meaning |
 |---|---|---|
 | `DRAM_NODE` | 0 | NUMA node with the CPUs and local DRAM |
-| `CXL_NODE` | auto | CXL memory node; `auto` = first CPU-less node (falls back to the remote socket and warns) |
+| `CXL_NODE` | auto | CXL memory node; `auto` = first CPU-less node (none found: stop, unless `ALLOW_NO_CXL=1`) |
 | `DATASETS` | `sift glove` | SIFT 500k (128-d, L2), GloVe 1M (200-d, cosine as L2 on unit vectors) |
 | `LAT_NQ` | 1000 | queries per latency point |
 
@@ -103,6 +103,11 @@ The default sweep points in `20_faiss3tier.sh` and `31_pg_tier3.sh` follow this;
   `daxctl reconfigure-device --mode=system-ram <dax device>` on the host. `00_check_system.sh`
   must show a CPU-less node and pick it as `CXL_NODE` (otherwise set `CXL_NODE` by hand).
 * `perf_event_paranoid` on the host must be <= 2 for CPU instruction counts.
+* `run_all.sh` starts with `00_check_system.sh` and stops if a check fails: no CPU-less (CXL)
+  node, `DRAM_NODE == CXL_NODE`, `/data` on overlayfs or without O_DIRECT, or a test
+  allocation on `CXL_NODE` whose pages do not land there. Every step also refuses to run
+  without a CXL node. `ALLOW_NO_CXL=1` lets a machine without CXL use its remote socket
+  instead (for trying the package out; those numbers are not CXL numbers).
 
 ## Docker notes
 

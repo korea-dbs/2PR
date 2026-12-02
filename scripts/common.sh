@@ -10,7 +10,13 @@ resolve_cxl_node() {
     if [ "$CXL_NODE" = auto ]; then
         CXL_NODE=$(python3 "$HERE/numa_nodes.py" --cxl)
         if [ "$CXL_NODE" = none ]; then
-            echo "WARNING: no CPU-less NUMA node found; using the remote socket node instead (CXL stand-in)" >&2
+            if [ "${ALLOW_NO_CXL:-0}" != 1 ]; then
+                echo "ERROR: no CPU-less NUMA node (CXL memory) found. Online the CXL memory as system RAM" >&2
+                echo "       (daxctl reconfigure-device --mode=system-ram ...), or set CXL_NODE=<node>." >&2
+                echo "       ALLOW_NO_CXL=1 uses the remote socket instead (testing only)." >&2
+                exit 1
+            fi
+            echo "WARNING: no CPU-less NUMA node found; ALLOW_NO_CXL=1: using the remote socket node (not CXL)" >&2
             CXL_NODE=$(python3 "$HERE/numa_nodes.py" --remote "$DRAM_NODE")
         fi
     fi
