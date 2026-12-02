@@ -5,6 +5,7 @@
 #     FAISS_OPT_LEVEL  generic | avx2 | avx512   (default avx2)
 #     MARCH            -march value for pgvector and the benchmarks (default native:
 #                      build the image on the machine you run it on)
+#     UID              uid of the container user; pass $(id -u) so /data files are yours
 #     TIER3_MU=1       also build the XCENA MU offload; needs the pxl SDK copied to
 #                      docker/xcena_sdk/{include,lib} first (not redistributed here)
 FROM ubuntu:24.04
@@ -63,8 +64,11 @@ RUN python3 -m venv /opt/venv \
     && /opt/venv/bin/pip install --no-cache-dir numpy pyarrow "psycopg[binary]"
 ENV PATH=/opt/venv/bin:/opt/tier3/bench:/opt/tier3/scripts:$PATH
 
-# PostgreSQL refuses to run as root
-RUN useradd -m -s /bin/bash bench && echo "bench ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/bench
+# PostgreSQL refuses to run as root. Give the container user your host uid
+# (--build-arg UID=$(id -u)) so files under the /data bind mount belong to you.
+ARG UID=1000
+RUN (userdel -r ubuntu 2>/dev/null || true) \
+    && useradd -m -s /bin/bash -u ${UID} bench && echo "bench ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/bench
 USER bench
 WORKDIR /opt/tier3
 CMD ["bash"]

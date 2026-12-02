@@ -22,7 +22,7 @@ vendor SDK, see below). Without it, stage 2 runs on the host CPU reading SQ8 fro
 
 ```bash
 git clone <this repo> tier3 && cd tier3
-docker build -f docker/Dockerfile -t tier3-cxl .          # ~20 min; build on the machine you test on
+docker build -f docker/Dockerfile --build-arg UID=$(id -u) -t tier3-cxl .   # ~20 min; build on the test machine
 
 # an SSD directory for data, indexes, the PostgreSQL cluster and results (~30 GB)
 mkdir -p /ssd/tier3data
@@ -54,6 +54,7 @@ Example: `DRAM_NODE=0 CXL_NODE=2 DATASETS=sift scripts/20_faiss3tier.sh`
 | `10_recall_study.sh` | recall@10 of PQ only / PQ+raw / PQ+SQ / PQ+SQ+raw (2-phase) on the same candidates, SQ8/6/4, plus the IVFFlat (no quantization) bound | `recall/<ds>_sq<b>.csv`, `.log` |
 | `20_faiss3tier.sh` | faiss3tier latency and recall, SQ8 on CXL vs on DRAM, raw rows from the SSD | `faiss3tier/<ds>.csv`, `.log` |
 | `21_faiss_baselines.sh` | stock FAISS IVFFlat / IVFPQ+refine / HNSW, all in DRAM (`PLACE=cxl`: all on CXL) | `faiss_baselines/<ds>_<place>.log` |
+| `22_eqmem.sh` | equal fast-memory budget: tier3 (DRAM PQ + CXL SQ8 + SSD raw) vs FAISS IVF-SQ8 / IVF-PQ(big) / IVF-RaBitQ sized to the same MB, wholly in DRAM (`PLACE="dram cxl"`: also wholly on CXL), with and without SSD rerank; 1-thread latency and QPS at `THREADS`; best point per recall target | `eqmem/<ds>.csv`, `<ds>_summary.md` |
 | `30_pg_setup.sh` | creates and starts the PostgreSQL cluster (tier3 regions on DRAM/CXL nodes, `debug_io_direct=data`) | `$DATA_DIR/pgdata` |
 | `31_pg_tier3.sh` | loads the data, builds `tier3ivf` (+ stock `ivfflat`, `hnsw`), recall/latency sweeps | `pg/<ds>.csv` |
 

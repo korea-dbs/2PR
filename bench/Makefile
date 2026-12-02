@@ -17,7 +17,7 @@ MU_OBJS  = $(MU_SRC)
 MU_LIBS  = -L$(PXL_SDK)/lib -Wl,-rpath,$(PXL_SDK)/lib -lpxl -lxpti
 endif
 
-all: rerank_recall faiss3tier faiss_bench
+all: rerank_recall faiss3tier faiss_bench eqmem_bench
 
 rerank_recall: rerank_recall.cpp
 	$(CXX) $(CXXFLAGS) -o $@ $< $(LIBS)
@@ -28,7 +28,10 @@ faiss3tier: faiss3tier.cpp tier3mu_api.h $(MU_OBJS)
 faiss_bench: faiss_bench.cpp
 	$(CXX) $(CXXFLAGS) -o $@ $< $(LIBS)
 
+eqmem_bench: eqmem_bench.cpp
+	$(CXX) $(CXXFLAGS) -o $@ $< $(LIBS) -luring -lnuma
+
 clean:
-	rm -f rerank_recall faiss3tier faiss_bench
+	rm -f rerank_recall faiss3tier faiss_bench eqmem_bench
 
 .PHONY: all clean
