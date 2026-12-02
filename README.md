@@ -99,20 +99,127 @@ The default sweep points in `20_faiss3tier.sh` and `31_pg_tier3.sh` follow this;
 
 ## Before the first run on a CXL server
 
-* The CXL memory must be online as a NUMA node (system-ram mode). If it is in devdax mode:
-  `daxctl reconfigure-device --mode=system-ram <dax device>` on the host. `00_check_system.sh`
-  must show a CPU-less node and pick it as `CXL_NODE` (otherwise set `CXL_NODE` by hand).
-* `perf_event_paranoid` on the host must be <= 2 for CPU instruction counts.
-* `run_all.sh` starts with `00_check_system.sh` and stops if a check fails: no CPU-less (CXL)
-  node, `DRAM_NODE == CXL_NODE`, `/data` on overlayfs or without O_DIRECT, or a test
-  allocation on `CXL_NODE` whose pages do not land there. Every step also refuses to run
-  without a CXL node. `ALLOW_NO_CXL=1` lets a machine without CXL use its remote socket
-  instead (for trying the package out; those numbers are not CXL numbers).
+`run_all.sh` starts with `00_check_system.sh` and stops if any check fails. Every step also
+refuses to run without a CXL node, so no step can silently produce non-CXL numbers.
+`ALLOW_NO_CXL=1` lets a machine without CXL use its remote socket instead (for trying the
+package out only; those numbers are not CXL numbers).
+
+What a good check looks like (CXL memory as node 2 here):
+
+```
+== NUMA nodes
+node cpus                         memory  distances
+   0 0-31                         251.5G  [10, 21, 14]
+   1 32-63                        251.9G  [21, 10, 24]
+   2 -                            128.0G  [14, 24, 10]  <- CPU-less (CXL memory?)
+DRAM_NODE=0  CXL_NODE=2
+O_DIRECT: ok
+node 0: sequential read ... GB/s from CPUs of node 0
+node 2: sequential read ... GB/s from CPUs of node 0     (lower than node 0)
+SQ-style allocation on CXL_NODE=2: pages on node(s) [2]
+CHECK: OK (DRAM_NODE=0, CXL_NODE=2)
+```
+
+Pick `DRAM_NODE` as the socket the CXL device is attached to (smallest distance to the CXL
+node), e.g. `DRAM_NODE=0` above.
+
+### Check failed: what to do
+
+| `00_check_system.sh` says | cause | fix |
+|---|---|---|
+| `ERROR: no CPU-less NUMA node (CXL memory) found` | CXL memory is not online as system RAM (devdax mode, no region, or kernel without CXL support) | [Bringing CXL memory online](#bringing-cxl-memory-online) |
+| `FAIL: DRAM_NODE == CXL_NODE` | wrong `DRAM_NODE`/`CXL_NODE` | set both by hand: `DRAM_NODE=0 CXL_NODE=2 scripts/run_all.sh` |
+| `NOTE: CXL_NODE=N has CPUs` | `CXL_NODE` points to a socket, not to CXL memory | set `CXL_NODE` to the CPU-less node |
+| `FAIL: node N: allocation failed` | the container may not use that node (cgroup cpuset) or lacks `SYS_NICE` | run with `--cap-add SYS_NICE`; inside the container `cat /sys/fs/cgroup/cpuset.mems.effective` must list the CXL node; on the host remove any `--cpuset-mems` / systemd `AllowedMemoryNodes` restriction |
+| `SQ-style allocation ... pages on node(s) [x]` with x != CXL node | the CXL node is full or its memory is offline / not movable | `numactl -H` (free memory of the node), [online the memory blocks](#bringing-cxl-memory-online) |
+| `FAIL: ... overlayfs` | `/data` is inside the container image | [mount an SSD directory](#the-data-directory-ssd) with `-v /ssd/dir:/data` |
+| `FAIL: O_DIRECT` | file system without direct I/O (tmpfs, overlayfs, some network/FUSE file systems) | put `/data` on ext4 or xfs on a local NVMe SSD |
+| `perf_event_paranoid=3` or `4` (no FAIL, but CPU instruction columns are `-1`) | the host forbids perf counters | on the host: `sudo sysctl kernel.perf_event_paranoid=2` |
+
+### Bringing CXL memory online
+
+All commands run **on the host** (not in the container), as root. Tools: `cxl` and `daxctl`
+from ndctl (Debian/Ubuntu: `sudo apt install ndctl daxctl cxl`; RHEL-likes: `sudo dnf install ndctl`).
+
+1. **Firmware and kernel see the device**
+   ```bash
+   lspci | grep -i cxl                      # the CXL device(s)
+   sudo cxl list -M                         # memory devices (mem0, ...)
+   grep -E 'CONFIG_CXL_(BUS|PCI|MEM|REGION)|CONFIG_DEV_DAX_KMEM' /boot/config-$(uname -r)
+   ```
+   Nothing listed: enable CXL in the BIOS (CXL / CXL.mem, sometimes per PCIe port), and use
+   a kernel with the options above (`=y` or `=m`; Linux 6.x). `sudo modprobe cxl_pci cxl_mem
+   cxl_acpi kmem` if they are modules.
+2. **A region exists**
+   ```bash
+   sudo cxl list -R                         # regions; empty -> create one
+   sudo cxl list -D -d root                 # root decoders, e.g. decoder0.0
+   sudo cxl create-region -t ram -d decoder0.0 -m mem0     # one device; add more memdevs to interleave
+   ```
+   Many BIOSes create the region themselves (then step 2 shows it already).
+3. **The region is system RAM, not devdax**
+   ```bash
+   daxctl list                              # "mode":"devdax" -> convert
+   sudo daxctl reconfigure-device --mode=system-ram dax0.0
+   # if it refuses because the memory is in use or offline: add --force, then
+   sudo daxctl online-memory dax0.0
+   ```
+   BIOS option names differ by vendor; "Specific Purpose Memory (SPM / EFI_MEMORY_SP)" makes
+   the kernel expose the memory as devdax (convert as above), "system memory" onlines it at
+   boot.
+4. **Verify**
+   ```bash
+   numactl -H                               # a node with memory and no CPUs
+   lsmem -o RANGE,SIZE,STATE,NODE | grep -v online   # nothing offline on that node
+   ```
+5. **After a reboot** steps 3-4 may be needed again. Optionally make onlining automatic:
+   kernel parameter `memhp_default_state=online_movable`, or
+   `echo online_movable | sudo tee /sys/devices/system/memory/auto_online_blocks` before
+   `daxctl reconfigure-device`.
+
+The default memory policy allocates from the CPU's local node first, so other processes
+reach the CPU-less CXL node only when local memory runs out; `online_movable` also keeps
+kernel allocations off it. The experiments place data there explicitly (`numactl`,
+`numa_alloc_onnode`), and `00_check_system.sh` verifies that the pages land there.
+
+### The data directory (SSD)
+
+`/data` holds datasets (~3 GB raw), indexes, the PostgreSQL cluster and results (~30 GB in
+total). The raw-vector tier is read from it with O_DIRECT, so it must be a **local NVMe SSD**
+with ext4 or xfs, ideally not the OS disk (OS I/O would disturb stage-3 latency).
+
+1. **Find a disk**
+   ```bash
+   lsblk -o NAME,SIZE,MODEL,FSTYPE,MOUNTPOINTS
+   ```
+   - An NVMe SSD that is already mounted (e.g. `/mnt/nvme1`): just use a directory on it,
+     skip to step 3.
+   - An empty, unmounted NVMe SSD: step 2. **On a shared server, make sure nobody uses the
+     disk** (no file system, no mount point, ask the administrator); step 2 erases it.
+2. **Create a file system and mount it** (erases `/dev/nvme1n1`; check the name twice)
+   ```bash
+   sudo mkfs.ext4 /dev/nvme1n1
+   sudo mkdir -p /mnt/ssd && sudo mount /dev/nvme1n1 /mnt/ssd
+   echo "UUID=$(sudo blkid -s UUID -o value /dev/nvme1n1) /mnt/ssd ext4 defaults,nofail 0 2" | sudo tee -a /etc/fstab
+   ```
+3. **A directory you own, bind-mounted into the container**
+   ```bash
+   sudo mkdir -p /mnt/ssd/tier3data && sudo chown $(id -u):$(id -g) /mnt/ssd/tier3data
+   docker build -f docker/Dockerfile --build-arg UID=$(id -u) -t tier3-cxl .
+   docker run --rm -it --cap-add SYS_NICE --security-opt seccomp=unconfined --shm-size 16g \
+       -v /mnt/ssd/tier3data:/data tier3-cxl
+   ```
+   Build the image with your `UID` so files written to `/data` belong to you; otherwise they
+   belong to uid 1000 on the host and you may not be able to delete them without sudo.
+4. **Verify inside the container**: `df -hT /data` shows ext4/xfs on `/dev/nvme...` (not
+   `overlay`), and `00_check_system.sh` prints `O_DIRECT: ok`.
+
+The page cache is not involved in stage 3 (O_DIRECT; PostgreSQL uses `debug_io_direct=data`),
+so no cache dropping is needed between runs.
 
 ## Docker notes
 
-* `/data` must be a bind mount of a real SSD file system: O_DIRECT does not work on overlayfs.
-  `00_check_system.sh` checks this.
+* `/data` must be a bind mount of a real SSD file system (see [The data directory](#the-data-directory-ssd)).
 * `--security-opt seccomp=unconfined`: Docker's default seccomp profile blocks io_uring, which
   faiss3tier uses for the SSD reads.
 * `--cap-add SYS_NICE` lets `numactl`/`mbind` place memory on any node; `--shm-size` is for
