@@ -43,6 +43,7 @@ RUN set -e; git clone https://github.com/facebookresearch/faiss.git /opt/faiss \
     && ln -sf /opt/faiss/build/faiss/lib$target.a /opt/faiss/build/faiss/libfaiss_selected.a
 
 COPY . /opt/tier3
+RUN (git -C /opt/tier3 rev-parse --short HEAD 2>/dev/null || echo unknown) > /opt/tier3/VERSION && rm -rf /opt/tier3/.git
 # optional XCENA SDK (headers + libs) for the MU offload
 RUN if [ "${TIER3_MU}" = 1 ]; then \
         test -d /opt/tier3/docker/xcena_sdk/lib || { echo "copy the pxl SDK to docker/xcena_sdk first"; exit 1; }; \

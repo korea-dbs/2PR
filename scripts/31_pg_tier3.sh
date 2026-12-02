@@ -3,7 +3,10 @@
 # VANILLA=1), then recall/latency sweeps.
 #   OFFLOAD=off            stage 2 on the host CPU, SQ8 read from CXL memory (default)
 #   OFFLOAD=off,par,par_tm also offload stage 2 to the XCENA MUs (image built with TIER3_MU=1)
-# -> $RESULTS_DIR/pg/<dataset>.csv
+# Logged per configuration: recall, latency (mean/p50/p99), stage times, SSD heap reads/query,
+# backend CPU instructions/query, QPS at CLIENTS concurrent connections (default $THREADS),
+# and with MU offload the MU instructions/query from a separate XPTI pass.
+# -> $RESULTS_DIR/pg/<dataset>.csv, xpti/
 source "$(dirname "$0")/common.sh"
 OUT=$RESULTS_DIR/pg; mkdir -p "$OUT"
 export PG_PORT
@@ -20,5 +23,7 @@ for ds in $DATASETS; do
     fi
     log "bench $ds"
     python3 "$HERE/pg_bench.py" "$D" "$ds" "$OUT/$ds.csv" --points ${POINTS:-$def} --offload "${OFFLOAD:-off}" \
-        --nq "$LAT_NQ" $([ "${VANILLA:-1}" = 1 ] && echo --vanilla)
+        --nq "$LAT_NQ" --clients "$(echo ${CLIENTS:-$THREADS} | tr ' ' ,)" \
+        --vanilla-probes "${VANILLA_PROBES:-8,16,32,64,128}" --hnsw-ef "${HNSW_EF:-32,64,128,256}" \
+        --mu-prof-dir "$OUT/xpti" --mu-prof-nq "${MU_PROF_NQ:-5}" $([ "${VANILLA:-1}" = 1 ] && echo --vanilla)
 done

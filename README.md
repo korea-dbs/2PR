@@ -62,6 +62,19 @@ Stock pgvector `ivfflat`/`hnsw` run under the same small `shared_buffers` with d
 their index pages also come from the SSD; for an all-in-memory reference, rerun
 `PG_SHARED_BUFFERS=16GB scripts/31_pg_tier3.sh` (or use `21_faiss_baselines.sh`).
 
+### What every run records
+
+* `$RESULTS_DIR/logs/<step>_<time>.log`: the complete output of each step, headed by the commit,
+  CPU, kernel, NUMA layout, config and environment overrides.
+* CSVs per step with recall, latency (mean/p50/p99), QPS (1-thread, and at `THREADS`
+  concurrent threads/clients for `22_eqmem` and `31_pg_tier3`), SSD reads per query, and
+  **CPU instructions per query** (user mode, perf_event; per stage for faiss3tier/eqmem,
+  per backend for PostgreSQL; `-1` if `perf_event_paranoid > 2`).
+* **MU instructions per query** (total, refine/merge, critical path) when MU modes run:
+  a separate short pass with XPTI profiling (`MU_PROF_NQ`, default 5 queries) so that the
+  profiling overhead does not touch the latency numbers -> `faiss3tier/<ds>_mu.csv`,
+  `pg/xpti/*/mu.csv`.
+
 Every latency run is single-threaded, one query at a time, pinned with
 `numactl --cpunodebind=$DRAM_NODE --membind=$DRAM_NODE`; only the SQ8 codes are placed on
 `CXL_NODE` (`numa_alloc_onnode` in faiss3tier, the `tier3.cxl_node` region in PostgreSQL).
@@ -83,6 +96,13 @@ From `10_recall_study.sh` (recall@10, same IVF centroids; "bound" = IVFFlat at t
 
 The default sweep points in `20_faiss3tier.sh` and `31_pg_tier3.sh` follow this; set
 `POINTS="nprobe:alpha:beta ..."` to change them.
+
+## Before the first run on a CXL server
+
+* The CXL memory must be online as a NUMA node (system-ram mode). If it is in devdax mode:
+  `daxctl reconfigure-device --mode=system-ram <dax device>` on the host. `00_check_system.sh`
+  must show a CPU-less node and pick it as `CXL_NODE` (otherwise set `CXL_NODE` by hand).
+* `perf_event_paranoid` on the host must be <= 2 for CPU instruction counts.
 
 ## Docker notes
 

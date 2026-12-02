@@ -28,4 +28,22 @@ dataset_vars() {  # dataset_vars sift|glove -> D, NLIST, PQ_M
 }
 
 log() { echo "[$(date +%T)] $*" >&2; }
-mkdir -p "$RESULTS_DIR"
+mkdir -p "$RESULTS_DIR/logs"
+
+# Every script keeps its complete output (stdout + stderr) in
+# $RESULTS_DIR/logs/<script>_<time>.log, headed by the run environment.
+if [ -z "${TIER3_LOG_ACTIVE:-}" ]; then   # per process (not exported): run_all.sh and each step get a log
+    TIER3_LOG_ACTIVE=1
+    LOGF=$RESULTS_DIR/logs/$(basename "$0" .sh)_$(date +%Y%m%d_%H%M%S).log
+    exec > >(tee -a "$LOGF") 2>&1
+    {
+        echo "### $(basename "$0") $*"
+        echo "### started $(date -Is) on $(hostname)"
+        echo "### repo $(cat "$ROOT/VERSION" 2>/dev/null || git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+        echo "### cpu $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2 | xargs), $(nproc) cpus, kernel $(uname -r)"
+        echo "### config: DATA_DIR=$DATA_DIR DRAM_NODE=$DRAM_NODE CXL_NODE=$CXL_NODE DATASETS=\"$DATASETS\" LAT_NQ=$LAT_NQ THREADS=\"${THREADS:-}\""
+        env | grep -E '^(POINTS|T3_POINTS|BASE_|MODES|OFFLOAD|PLACE|SQ_BITS|NPROBES|ALPHAS|BETAS|EFS|EQMEM_NQ|MU_PROF_NQ|CLIENTS)=' | sed 's/^/### env /' || true
+        numactl -H 2>/dev/null | sed 's/^/### numa /'
+        echo "### perf_event_paranoid=$(cat /proc/sys/kernel/perf_event_paranoid 2>/dev/null) (<= 2 needed for CPU instruction counts)"
+    }
+fi

@@ -19,6 +19,10 @@
 // queries are spread over the threads with an atomic counter; QPS = NQ / wall time.
 // Memory: serialized size of the index (= resident bytes of codes, ids, centroids,
 // codebooks) and of the SQ8 codes, printed per configuration.
+// CPU instructions: user-mode instructions per query (perf_event, each thread counts
+// itself), split into stage 1 (index search), stage 2 (tier3: SQ8 on CXL), stage 3
+// (raw rerank incl. io_uring submit/reap); kernel I/O work is not included. -1 when
+// perf events are unavailable (perf_event_paranoid > 2 or blocked by seccomp).
 // Output: one CSV line per (params, threads), prefixed "csv,".
 #include <faiss/IndexIVF.h>
 #include <faiss/IndexIVFPQ.h>
@@ -28,7 +32,9 @@
 #include <faiss/index_factory.h>
 #include <faiss/index_io.h>
 #include <fcntl.h>
+#include <linux/perf_event.h>
 #include <liburing.h>
+#include <sys/syscall.h>
 #include <numa.h>
 #include <omp.h>
 #include <unistd.h>
@@ -55,6 +61,34 @@ static std::vector<float> readFbin(const char* p, uint32_t& n, uint32_t& d)
     fclose(f);
     return v;
 }
+// user-mode instructions retired by the calling thread (-1 if perf events are unavailable)
+struct InstrCtr
+{
+    int fd = -1;
+    InstrCtr()
+    {
+        perf_event_attr a{};
+        a.type = PERF_TYPE_HARDWARE;
+        a.size = sizeof a;
+        a.config = PERF_COUNT_HW_INSTRUCTIONS;
+        a.exclude_kernel = 1;
+        a.exclude_hv = 1;
+        fd = (int)syscall(SYS_perf_event_open, &a, 0, -1, -1, 0);
+    }
+    ~InstrCtr()
+    {
+        if (fd >= 0)
+            close(fd);
+    }
+    long long read() const
+    {
+        long long v = 0;
+        if (fd < 0 || ::read(fd, &v, sizeof v) != sizeof v)
+            return 0;
+        return v;
+    }
+};
+
 static double nowUs()
 {
     return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -212,9 +246,15 @@ int main(int argc, char** argv)
             std::vector<double> lat(nq);
             std::vector<long> pages(nq);
             std::atomic<uint32_t> next{0};
+            std::atomic<long long> iS1{0}, iS2{0}, iS3{0};
+            std::atomic<bool> haveCtr{true};
             auto worker = [&](uint32_t lo, uint32_t hi, bool timed) {
                 omp_set_num_threads(1);
                 RawReader rr(fd, d, std::max(beta, 1));
+                InstrCtr ic;
+                if (timed && ic.fd < 0)
+                    haveCtr = false;
+                long long a1 = 0, a2 = 0, a3 = 0;
                 std::unique_ptr<faiss::ScalarQuantizer::SQDistanceComputer> dc;
                 if (tier3)
                 {
@@ -232,7 +272,9 @@ int main(int argc, char** argv)
                         break;
                     const float* q = Q.data() + (size_t)i * d;
                     double t0 = nowUs();
+                    long long x0 = ic.read();
                     idx->search(1, q, k1, d1.data(), c1.data());
+                    long long x1 = ic.read();
                     int m = 0;
                     if (tier3)
                     {
@@ -250,6 +292,7 @@ int main(int argc, char** argv)
                         for (int c = 0; c < k1 && c < beta; c++)
                             if (c1[c] >= 0)
                                 c2[m++] = c1[c];
+                    long long x2 = ic.read();
                     if (tier3 || beta > 0)
                     {
                         long pg = rr.distances(q, c2.data(), m, d3.data());
@@ -269,8 +312,13 @@ int main(int argc, char** argv)
                         for (int c = 0; c < K; c++)
                             L[(size_t)i * K + c] = c1[c];
                     if (timed)
+                    {
                         lat[i] = nowUs() - t0;
+                        long long x3 = ic.read();
+                        a1 += x1 - x0, a2 += x2 - x1, a3 += x3 - x2;
+                    }
                 }
+                iS1 += a1, iS2 += a2, iS3 += a3;
             };
             worker(0, std::min<uint32_t>(nq, 50), false); // warm-up (CPU caches, TLB; O_DIRECT so no page cache)
             double w0 = nowUs();
@@ -297,10 +345,13 @@ int main(int argc, char** argv)
             double mean = 0;
             for (double x : lat)
                 mean += x;
-            // csv,config,params,threads,recall,qps,mean_us,p50_us,p99_us,ssd_pages_per_q,index_MB,sq8_MB
-            printf("csv,%s,%s,%d,%.4f,%.0f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f\n", cfg.c_str(), argv[pi], T,
+            double c1q = haveCtr ? (double)iS1 / nq : -1, c2q = haveCtr ? (double)iS2 / nq : -1,
+                   c3q = haveCtr ? (double)iS3 / nq : -1;
+            // csv,config,params,threads,recall,qps,mean_us,p50_us,p99_us,ssd_pages_per_q,index_MB,sq8_MB,
+            //     cpu_instr_per_q,cpu_instr_s1,cpu_instr_s2,cpu_instr_s3
+            printf("csv,%s,%s,%d,%.4f,%.0f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.0f,%.0f,%.0f,%.0f\n", cfg.c_str(), argv[pi], T,
                    (double)hits / (nq * K), nq / wall * 1e6, mean / nq, sl[nq / 2], sl[(size_t)(0.99 * (nq - 1))],
-                   (double)pg / nq, idxMB, sqBytes / 1048576.0);
+                   (double)pg / nq, idxMB, sqBytes / 1048576.0, haveCtr ? c1q + c2q + c3q : -1, c1q, c2q, c3q);
             fflush(stdout);
         }
     }
